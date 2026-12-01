@@ -19,6 +19,7 @@ export interface Article {
   category: string;
   paragraphs: ParagraphPair[];
   createdAt: number;
+  updatedAt?: number;
   readCount: number;
 }
 
@@ -48,13 +49,46 @@ export interface VocabEntry {
   articleTitle: string;
   mastered: boolean;
   lastLookedUpAt: number;
+  // Phase 3: SRS (SM-2) fields
+  intervalDays?: number;
+  easeFactor?: number;
+  repetitions?: number;
   nextReviewAt?: number;
+  lastReviewedAt?: number;
+}
+
+/** Phase 2: 個人化詞彙水位資料 */
+export interface UserProfile {
+  vocabLevel: number; // 1000 ~ 15000，對應估算詞彙量
+  articlesCompleted: number;
+  totalLookups: number;
+  updatedAt: number;
+}
+
+export interface FirebaseWebConfig {
+  apiKey: string;
+  authDomain: string;
+  projectId: string;
+  storageBucket?: string;
+  messagingSenderId?: string;
+  appId: string;
 }
 
 export interface UserSettings {
   geminiApiKey: string;
   geminiModel: string;
+  autoFallbackModel?: boolean;
   readingMode: ReadingMode;
   fontSize: 'sm' | 'md' | 'lg';
   darkMode: boolean;
+  firebaseConfig?: FirebaseWebConfig | null;
+}
+
+export type SyncStatus = 'unconfigured' | 'signed-out' | 'syncing' | 'synced' | 'error';
+
+export interface CloudUser {
+  uid: string;
+  email: string | null;
+  displayName: string | null;
+  photoURL: string | null;
 }

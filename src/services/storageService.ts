@@ -1,18 +1,22 @@
-import { Article, UserSettings, VocabEntry, WordAnalysis } from '../types';
+import { Article, UserProfile, UserSettings, VocabEntry, WordAnalysis } from '../types';
+import { DEFAULT_PROFILE } from '../utils/vocabLevel';
 
 const KEYS = {
   SETTINGS: 'eng_reader_settings_v1',
   ARTICLES: 'eng_reader_articles_v1',
   VOCAB: 'eng_reader_vocab_v1',
   WORD_CACHE: 'eng_reader_word_cache_v1',
+  PROFILE: 'eng_reader_profile_v1',
 };
 
 export const DEFAULT_SETTINGS: UserSettings = {
   geminiApiKey: '',
   geminiModel: 'gemini-3.8-flash',
+  autoFallbackModel: true,
   readingMode: 'en-only',
   fontSize: 'md',
   darkMode: false,
+  firebaseConfig: null,
 };
 
 const SAMPLE_ARTICLES: Article[] = [
@@ -56,16 +60,32 @@ function safeWrite<T>(key: string, value: T): void {
   localStorage.setItem(key, JSON.stringify(value));
 }
 
+export interface BackupPayload {
+  version: number;
+  exportedAt: number;
+  profile: UserProfile;
+  articles: Article[];
+  vocab: Record<string, VocabEntry>;
+  wordCache: Record<string, WordAnalysis>;
+}
+
 export const storageService = {
   getSettings(): UserSettings {
     const merged = { ...DEFAULT_SETTINGS, ...safeRead<Partial<UserSettings>>(KEYS.SETTINGS, {}) };
-    if (merged.geminiModel === 'gemini-2.5-flash' || merged.geminiModel === 'gemini-2.0-flash') {
-      merged.geminiModel = 'gemini-3.8-flash';
+    if (merged.autoFallbackModel === undefined) {
+      merged.autoFallbackModel = true;
     }
     return merged;
   },
   saveSettings(settings: UserSettings): void {
     safeWrite(KEYS.SETTINGS, settings);
+  },
+
+  getProfile(): UserProfile {
+    return { ...DEFAULT_PROFILE, ...safeRead<Partial<UserProfile>>(KEYS.PROFILE, {}) };
+  },
+  saveProfile(profile: UserProfile): void {
+    safeWrite(KEYS.PROFILE, profile);
   },
 
   getArticles(): Article[] {
@@ -90,6 +110,9 @@ export const storageService = {
   getWordCache(): Record<string, WordAnalysis> {
     return safeRead<Record<string, WordAnalysis>>(KEYS.WORD_CACHE, {});
   },
+  saveWordCache(cache: Record<string, WordAnalysis>): void {
+    safeWrite(KEYS.WORD_CACHE, cache);
+  },
   getCachedWord(wordKey: string): WordAnalysis | undefined {
     const cache = this.getWordCache();
     return cache[wordKey.toLowerCase()];
@@ -103,5 +126,45 @@ export const storageService = {
       cache[lemmaKey] = analysis;
     }
     safeWrite(KEYS.WORD_CACHE, cache);
+  },
+
+  exportBackup(): BackupPayload {
+    return {
+      version: 2,
+      exportedAt: Date.now(),
+      profile: this.getProfile(),
+      articles: this.getArticles(),
+      vocab: this.getVocab(),
+      wordCache: this.getWordCache(),
+    };
+  },
+
+  importBackup(payload: Partial<BackupPayload>): {
+    profile: UserProfile;
+    articles: Article[];
+    vocab: Record<string, VocabEntry>;
+    wordCache: Record<string, WordAnalysis>;
+  } {
+    const nextProfile = payload.profile
+      ? { ...DEFAULT_PROFILE, ...payload.profile }
+      : this.getProfile();
+    const nextArticles = Array.isArray(payload.articles) ? payload.articles : this.getArticles();
+    const nextVocab = payload.vocab && typeof payload.vocab === 'object' ? payload.vocab : this.getVocab();
+    const nextCache =
+      payload.wordCache && typeof payload.wordCache === 'object'
+        ? { ...this.getWordCache(), ...payload.wordCache }
+        : this.getWordCache();
+
+    this.saveProfile(nextProfile);
+    this.saveArticles(nextArticles);
+    this.saveVocab(nextVocab);
+    this.saveWordCache(nextCache);
+
+    return {
+      profile: nextProfile,
+      articles: nextArticles,
+      vocab: nextVocab,
+      wordCache: nextCache,
+    };
   },
 };

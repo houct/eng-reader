@@ -1,7 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookMarked,
   BookOpen,
+  Cloud,
+  CloudOff,
+  Gauge,
+  GraduationCap,
   Moon,
   Plus,
   Search,
@@ -12,30 +16,59 @@ import {
 import {
   Article,
   CEFRLevel,
+  CloudUser,
+  FirebaseWebConfig,
   ReadingMode,
+  SyncStatus,
+  UserProfile,
   UserSettings,
   VocabEntry,
   WordAnalysis,
 } from './types';
 import { storageService } from './services/storageService';
 import { batchLookupWordsWithGemini, lookupWordWithGemini } from './services/geminiService';
+import {
+  mergeCloudAndLocal,
+  pullCloudData,
+  pushCloudData,
+  resolveFirebaseConfig,
+  signInWithGoogle,
+  signOutGoogle,
+  subscribeAuthState,
+} from './services/firebaseService';
+import {
+  adjustProfileOnArticleCompleted,
+  adjustProfileOnLookup,
+  adjustProfileOnMastered,
+  getVocabLevelMeta,
+} from './utils/vocabLevel';
+import { ReviewRating, calculateNextReview, getDueReviewWords } from './utils/srs';
 import { ArticleUploadModal } from './components/ArticleUploadModal';
 import { ReaderView } from './components/ReaderView';
 import { WordDrawer } from './components/WordDrawer';
 import { VocabListView } from './components/VocabListView';
 import { SettingsModal } from './components/SettingsModal';
+import { ReviewModal } from './components/ReviewModal';
 
 export function App() {
   const [settings, setSettings] = useState<UserSettings>(() => storageService.getSettings());
+  const [profile, setProfile] = useState<UserProfile>(() => storageService.getProfile());
   const [articles, setArticles] = useState<Article[]>(() => storageService.getArticles());
   const [vocabMap, setVocabMap] = useState<Record<string, VocabEntry>>(() =>
     storageService.getVocab()
   );
 
+  // Cloud Sync State
+  const [cloudUser, setCloudUser] = useState<CloudUser | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('unconfigured');
+  const [syncError, setSyncError] = useState('');
+  const syncTimerRef = useRef<number | null>(null);
+
   const [activeTab, setActiveTab] = useState<'library' | 'vocab'>('library');
   const [activeArticleId, setActiveArticleId] = useState<string | null>(null);
   const [showUpload, setShowUpload] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showReview, setShowReview] = useState(false);
 
   // Library filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -53,15 +86,108 @@ export function App() {
     error: string;
   } | null>(null);
 
+  const activeFirebaseConfig = useMemo(
+    () => resolveFirebaseConfig(settings.firebaseConfig),
+    [settings.firebaseConfig]
+  );
+
+  const performFullSync = useCallback(
+    async (cfg: FirebaseWebConfig, uid: string) => {
+      setSyncStatus('syncing');
+      setSyncError('');
+      try {
+        const cloud = await pullCloudData(cfg, uid);
+        const local = {
+          profile: storageService.getProfile(),
+          articles: storageService.getArticles(),
+          vocab: storageService.getVocab(),
+          wordCache: storageService.getWordCache(),
+        };
+        const merged = mergeCloudAndLocal(local, cloud);
+        storageService.saveProfile(merged.profile);
+        storageService.saveArticles(merged.articles);
+        storageService.saveVocab(merged.vocab);
+        storageService.saveWordCache(merged.wordCache);
+
+        setProfile(merged.profile);
+        setArticles(merged.articles);
+        setVocabMap(merged.vocab);
+
+        await pushCloudData(cfg, uid, merged);
+        setSyncStatus('synced');
+      } catch (err) {
+        setSyncStatus('error');
+        setSyncError(err instanceof Error ? err.message : '同步失敗');
+      }
+    },
+    []
+  );
+
+  // Subscribe to Firebase Auth state
+  useEffect(() => {
+    if (!activeFirebaseConfig) {
+      setCloudUser(null);
+      setSyncStatus('unconfigured');
+      return;
+    }
+
+    setSyncStatus('signed-out');
+    const unsubscribe = subscribeAuthState(activeFirebaseConfig, (user) => {
+      setCloudUser(user);
+      if (user) {
+        performFullSync(activeFirebaseConfig, user.uid);
+      } else {
+        setSyncStatus('signed-out');
+      }
+    });
+
+    return () => unsubscribe();
+  }, [activeFirebaseConfig, performFullSync]);
+
+  // Debounced cloud push when local data updates while signed in
+  const scheduleCloudPush = useCallback(
+    (partial: {
+      profile?: UserProfile;
+      articles?: Article[];
+      vocab?: Record<string, VocabEntry>;
+      wordCache?: Record<string, WordAnalysis>;
+    }) => {
+      if (!activeFirebaseConfig || !cloudUser) return;
+      if (syncTimerRef.current) {
+        window.clearTimeout(syncTimerRef.current);
+      }
+      setSyncStatus('syncing');
+      syncTimerRef.current = window.setTimeout(async () => {
+        try {
+          await pushCloudData(activeFirebaseConfig, cloudUser.uid, partial);
+          setSyncStatus('synced');
+        } catch (err) {
+          setSyncStatus('error');
+          setSyncError(err instanceof Error ? err.message : '雲端寫入失敗');
+        }
+      }, 900);
+    },
+    [activeFirebaseConfig, cloudUser]
+  );
+
   const updateSettings = (next: UserSettings) => {
     setSettings(next);
     storageService.saveSettings(next);
+  };
+
+  const updateProfile = (next: UserProfile) => {
+    setProfile(next);
+    storageService.saveProfile(next);
+    scheduleCloudPush({ profile: next });
   };
 
   const activeArticle = useMemo(
     () => articles.find((a) => a.id === activeArticleId) ?? null,
     [articles, activeArticleId]
   );
+
+  const dueWords = useMemo(() => getDueReviewWords(vocabMap), [vocabMap]);
+  const levelMeta = useMemo(() => getVocabLevelMeta(profile.vocabLevel), [profile.vocabLevel]);
 
   const categories = useMemo(() => {
     const set = new Set(articles.map((a) => a.category));
@@ -87,9 +213,10 @@ export function App() {
   }, [articles, levelFilter, categoryFilter, searchQuery]);
 
   const handleAddArticle = (article: Article) => {
-    const next = [article, ...articles];
+    const next = [{ ...article, updatedAt: Date.now() }, ...articles];
     setArticles(next);
     storageService.saveArticles(next);
+    scheduleCloudPush({ articles: next });
     setActiveArticleId(article.id);
   };
 
@@ -99,6 +226,24 @@ export function App() {
     const next = articles.filter((a) => a.id !== id);
     setArticles(next);
     storageService.saveArticles(next);
+    scheduleCloudPush({ articles: next });
+  };
+
+  const handleCompleteArticle = (article: Article, unlookedTargetCount: number) => {
+    const nextArticles = articles.map((a) =>
+      a.id === article.id ? { ...a, readCount: (a.readCount ?? 0) + 1, updatedAt: Date.now() } : a
+    );
+    setArticles(nextArticles);
+    storageService.saveArticles(nextArticles);
+
+    const nextProfile = adjustProfileOnArticleCompleted(
+      profile,
+      article.level,
+      unlookedTargetCount
+    );
+    setProfile(nextProfile);
+    storageService.saveProfile(nextProfile);
+    scheduleCloudPush({ articles: nextArticles, profile: nextProfile });
   };
 
   const handleOpenWord = async (
@@ -122,6 +267,7 @@ export function App() {
     // 更新點查次數與生字本紀錄
     const currentEntry = vocabMap[cleanKey];
     const nextEntry: VocabEntry = {
+      ...currentEntry,
       word: cleanKey,
       lookupCount: (currentEntry?.lookupCount ?? 0) + (forceRefresh ? 0 : 1),
       exampleSentence: sentence || currentEntry?.exampleSentence || '',
@@ -133,6 +279,14 @@ export function App() {
     const nextVocab = { ...vocabMap, [cleanKey]: nextEntry };
     setVocabMap(nextVocab);
     storageService.saveVocab(nextVocab);
+
+    let nextProfile = profile;
+    if (!forceRefresh) {
+      nextProfile = adjustProfileOnLookup(profile, cleanKey);
+      setProfile(nextProfile);
+      storageService.saveProfile(nextProfile);
+    }
+    scheduleCloudPush({ vocab: nextVocab, profile: nextProfile });
 
     try {
       const { analysis, fromCache } = await lookupWordWithGemini(
@@ -152,6 +306,10 @@ export function App() {
         },
         forceRefresh
       );
+
+      if (!fromCache) {
+        scheduleCloudPush({ wordCache: storageService.getWordCache() });
+      }
 
       setDrawerWord((prev) =>
         prev
@@ -180,12 +338,55 @@ export function App() {
   const handleToggleMastered = (wordKey: string) => {
     const existing = vocabMap[wordKey];
     if (!existing) return;
+    const becameMastered = !existing.mastered;
     const nextVocab = {
       ...vocabMap,
-      [wordKey]: { ...existing, mastered: !existing.mastered },
+      [wordKey]: { ...existing, mastered: becameMastered },
     };
     setVocabMap(nextVocab);
     storageService.saveVocab(nextVocab);
+
+    const nextProfile = adjustProfileOnMastered(profile, wordKey, becameMastered);
+    setProfile(nextProfile);
+    storageService.saveProfile(nextProfile);
+    scheduleCloudPush({ vocab: nextVocab, profile: nextProfile });
+  };
+
+  const handleRateReview = (wordKey: string, rating: ReviewRating) => {
+    const existing = vocabMap[wordKey];
+    if (!existing) return;
+    const updated = calculateNextReview(existing, rating);
+    const nextVocab = { ...vocabMap, [wordKey]: updated };
+    setVocabMap(nextVocab);
+    storageService.saveVocab(nextVocab);
+
+    let nextProfile = profile;
+    if (!existing.mastered && updated.mastered) {
+      nextProfile = adjustProfileOnMastered(profile, wordKey, true);
+      setProfile(nextProfile);
+      storageService.saveProfile(nextProfile);
+    }
+    scheduleCloudPush({ vocab: nextVocab, profile: nextProfile });
+  };
+
+  const handleExportBackup = () => {
+    const data = storageService.exportBackup();
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `eng-reader-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportBackup = (jsonText: string) => {
+    const parsed = JSON.parse(jsonText);
+    const restored = storageService.importBackup(parsed);
+    setProfile(restored.profile);
+    setArticles(restored.articles);
+    setVocabMap(restored.vocab);
+    scheduleCloudPush(restored);
   };
 
   const rootCls = settings.darkMode
@@ -208,16 +409,19 @@ export function App() {
           fontSize={settings.fontSize}
           darkMode={settings.darkMode}
           vocabMap={vocabMap}
+          vocabLevel={profile.vocabLevel}
+          apiKey={settings.geminiApiKey}
           onBack={() => setActiveArticleId(null)}
           onChangeMode={(mode: ReadingMode) => updateSettings({ ...settings, readingMode: mode })}
           onChangeFontSize={(fontSize) => updateSettings({ ...settings, fontSize })}
           onToggleDarkMode={() => updateSettings({ ...settings, darkMode: !settings.darkMode })}
           onWordClick={(w, s) => handleOpenWord(w, s, false)}
+          onCompleteArticle={handleCompleteArticle}
           onBatchPrefetch={async (art, onProgress) => {
             const items = art.paragraphs.flatMap((p) =>
               (p.targetWords ?? []).map((w) => ({ word: w, sentence: p.en }))
             );
-            return batchLookupWordsWithGemini(
+            const count = await batchLookupWordsWithGemini(
               items,
               settings.geminiApiKey,
               settings.geminiModel,
@@ -225,6 +429,10 @@ export function App() {
                 onProgress(`AI 暫時忙碌，${delayMs / 1000} 秒後進行第 ${attempt} 次重試...`);
               }
             );
+            if (count > 0) {
+              scheduleCloudPush({ wordCache: storageService.getWordCache() });
+            }
+            return count;
           }}
         />
       ) : (
@@ -237,11 +445,13 @@ export function App() {
               </div>
               <div>
                 <h1 className="text-xl font-bold tracking-tight">英文閱讀學習器</h1>
-                <p className="text-xs opacity-65">雜誌與新聞深度閱讀 · 9 維度單字解析</p>
+                <p className="text-xs opacity-65">
+                  智慧詞彙水位 · 9 維度查字 · SRS 複習與雲端同步
+                </p>
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <button
                 type="button"
                 onClick={() => updateSettings({ ...settings, darkMode: !settings.darkMode })}
@@ -273,6 +483,59 @@ export function App() {
             </div>
           </header>
 
+          {/* Compact Status Strip: Vocab Level + SRS + Cloud Sync */}
+          <div
+            className={`rounded-2xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
+              settings.darkMode
+                ? 'bg-slate-900/70 border-slate-800'
+                : 'bg-white border-stone-200 shadow-2xs'
+            }`}
+          >
+            <div className="flex flex-wrap items-center gap-4">
+              <button
+                type="button"
+                onClick={() => setShowSettings(true)}
+                className="inline-flex items-center gap-1.5 hover:text-indigo-500 transition"
+                title="調整詞彙水位"
+              >
+                <Gauge className="w-4 h-4 text-indigo-500" />
+                <span>
+                  詞彙水位：<strong>{profile.vocabLevel.toLocaleString()}</strong>（{levelMeta.cefr}）
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowSettings(true)}
+                className="inline-flex items-center gap-1.5 hover:text-indigo-500 transition"
+              >
+                {cloudUser ? (
+                  <Cloud className="w-4 h-4 text-emerald-500" />
+                ) : (
+                  <CloudOff className="w-4 h-4 opacity-50" />
+                )}
+                <span>
+                  {cloudUser
+                    ? syncStatus === 'syncing'
+                      ? '雲端同步中...'
+                      : `已同步 (${cloudUser.displayName || cloudUser.email})`
+                    : '本機儲存（點此開啟雲端同步）'}
+                </span>
+              </button>
+            </div>
+
+            {dueWords.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowReview(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-100 dark:bg-indigo-950 px-2.5 py-1 font-semibold text-indigo-700 dark:text-indigo-300 hover:opacity-85"
+              >
+                <GraduationCap className="w-3.5 h-3.5" />
+                今日待複習 {dueWords.length} 字 →
+              </button>
+            )}
+          </div>
+
           {/* View Tabs */}
           <div className="flex items-center gap-2 border-b border-stone-200 dark:border-slate-800 pb-3">
             <button
@@ -298,6 +561,17 @@ export function App() {
             >
               <BookMarked className="w-4 h-4" />
               生字複習本 ({Object.keys(vocabMap).length})
+              {dueWords.length > 0 && (
+                <span
+                  className={`ml-1 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                    activeTab === 'vocab'
+                      ? 'bg-white/20 text-white'
+                      : 'bg-rose-500 text-white'
+                  }`}
+                >
+                  {dueWords.length}
+                </span>
+              )}
             </button>
           </div>
 
@@ -404,7 +678,10 @@ export function App() {
 
                       <div className="mt-4 flex items-center justify-between text-xs opacity-55">
                         <span>{art.source || '自訂文章'}</span>
-                        <span>{art.paragraphs.length} 段</span>
+                        <span>
+                          {art.paragraphs.length} 段
+                          {art.readCount > 0 ? ` · 已讀 ${art.readCount} 次` : ''}
+                        </span>
                       </div>
                     </article>
                   ))}
@@ -414,9 +691,11 @@ export function App() {
           ) : (
             <VocabListView
               vocabMap={vocabMap}
+              dueCount={dueWords.length}
               darkMode={settings.darkMode}
               onSelectWord={(w, s) => handleOpenWord(w, s, false)}
               onToggleMastered={handleToggleMastered}
+              onStartReview={() => setShowReview(true)}
             />
           )}
         </div>
@@ -439,8 +718,44 @@ export function App() {
       {showSettings && (
         <SettingsModal
           settings={settings}
-          onSave={updateSettings}
+          profile={profile}
+          cloudUser={cloudUser}
+          syncStatus={syncStatus}
+          syncError={syncError}
+          onSave={(nextSettings, nextProfile) => {
+            updateSettings(nextSettings);
+            updateProfile(nextProfile);
+          }}
+          onGoogleSignIn={async (cfg) => {
+            const nextSettings = { ...settings, firebaseConfig: cfg };
+            updateSettings(nextSettings);
+            const user = await signInWithGoogle(cfg);
+            setCloudUser(user);
+            await performFullSync(cfg, user.uid);
+          }}
+          onGoogleSignOut={async () => {
+            await signOutGoogle();
+            setCloudUser(null);
+            setSyncStatus('signed-out');
+          }}
+          onSyncNow={async () => {
+            if (activeFirebaseConfig && cloudUser) {
+              await performFullSync(activeFirebaseConfig, cloudUser.uid);
+            }
+          }}
+          onExportBackup={handleExportBackup}
+          onImportBackup={handleImportBackup}
           onClose={() => setShowSettings(false)}
+        />
+      )}
+
+      {showReview && (
+        <ReviewModal
+          dueWords={dueWords}
+          wordCache={storageService.getWordCache()}
+          darkMode={settings.darkMode}
+          onRate={handleRateReview}
+          onClose={() => setShowReview(false)}
         />
       )}
 

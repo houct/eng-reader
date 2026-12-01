@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  CheckCircle2,
   Columns2,
   Eye,
   EyeOff,
@@ -11,9 +12,11 @@ import {
   Sparkles,
   Sun,
   Volume2,
+  Wand2,
 } from 'lucide-react';
 import { Article, ReadingMode, VocabEntry } from '../types';
 import { ttsService } from '../services/ttsService';
+import { getVocabLevelMeta, shouldPreHighlightWord } from '../utils/vocabLevel';
 
 interface Props {
   article: Article;
@@ -21,12 +24,15 @@ interface Props {
   fontSize: 'sm' | 'md' | 'lg';
   darkMode: boolean;
   vocabMap: Record<string, VocabEntry>;
+  vocabLevel: number;
+  apiKey: string;
   onBack: () => void;
   onChangeMode: (mode: ReadingMode) => void;
   onChangeFontSize: (size: 'sm' | 'md' | 'lg') => void;
   onToggleDarkMode: () => void;
   onWordClick: (word: string, sentence: string) => void;
   onBatchPrefetch: (article: Article, onProgress: (msg: string) => void) => Promise<number>;
+  onCompleteArticle: (article: Article, unlookedTargetCount: number) => void;
 }
 
 function extractSentenceForToken(paragraph: string, charIndex: number): string {
@@ -47,16 +53,24 @@ export const ReaderView: React.FC<Props> = ({
   fontSize,
   darkMode,
   vocabMap,
+  vocabLevel,
+  apiKey,
   onBack,
   onChangeMode,
   onChangeFontSize,
   onToggleDarkMode,
   onWordClick,
   onBatchPrefetch,
+  onCompleteArticle,
 }) => {
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
   const [prefetching, setPrefetching] = useState(false);
   const [prefetchMsg, setPrefetchMsg] = useState('');
+  const [aiSpeakingId, setAiSpeakingId] = useState<string | null>(null);
+  const [ttsError, setTtsError] = useState('');
+  const [completedToast, setCompletedToast] = useState(false);
+
+  const levelMeta = useMemo(() => getVocabLevelMeta(vocabLevel), [vocabLevel]);
 
   const handleBatchPrefetch = async () => {
     setPrefetching(true);
@@ -73,6 +87,34 @@ export const ReaderView: React.FC<Props> = ({
     } finally {
       setPrefetching(false);
     }
+  };
+
+  const handleAiSpeak = async (paragraphId: string, text: string) => {
+    setTtsError('');
+    setAiSpeakingId(paragraphId);
+    try {
+      await ttsService.speakWithGeminiAI(text, apiKey);
+    } catch (err) {
+      setTtsError(err instanceof Error ? err.message : 'AI 朗讀失敗');
+    } finally {
+      setAiSpeakingId(null);
+    }
+  };
+
+  const handleMarkCompleted = () => {
+    const allTargets = new Set<string>();
+    for (const p of article.paragraphs) {
+      for (const w of p.targetWords ?? []) {
+        allTargets.add(w.toLowerCase());
+      }
+    }
+    let unlookedCount = 0;
+    for (const w of allTargets) {
+      if (!vocabMap[w]) unlookedCount++;
+    }
+    onCompleteArticle(article, unlookedCount);
+    setCompletedToast(true);
+    setTimeout(() => setCompletedToast(false), 3500);
   };
 
   const toggleParagraphZh = (id: string) => {
@@ -102,15 +144,15 @@ export const ReaderView: React.FC<Props> = ({
       const vocab = vocabMap[lower];
       const isMastered = vocab?.mastered;
       const isSaved = Boolean(vocab && !isMastered);
-      const isTarget = !isMastered && targetSet.has(lower);
+      const isPreHighlighted = shouldPreHighlightWord(part, vocabLevel, targetSet, vocabMap);
 
       let highlightCls = 'hover:bg-indigo-500/15 hover:text-indigo-600 dark:hover:text-indigo-300';
       if (isSaved) {
         highlightCls =
           'bg-amber-200/60 dark:bg-amber-500/25 underline decoration-amber-500 decoration-dotted underline-offset-4';
-      } else if (isTarget) {
+      } else if (isPreHighlighted) {
         highlightCls =
-          'underline decoration-indigo-400/70 decoration-dashed underline-offset-4 hover:bg-indigo-500/15';
+          'underline decoration-indigo-400/75 decoration-dashed underline-offset-4 hover:bg-indigo-500/15';
       }
 
       return (
@@ -221,12 +263,17 @@ export const ReaderView: React.FC<Props> = ({
             </span>
             <span className="opacity-60">{article.date}</span>
             {article.source && <span className="opacity-60">· {article.source}</span>}
+            {article.readCount > 0 && (
+              <span className="rounded-md bg-emerald-100/80 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 px-2 py-0.5">
+                已讀 {article.readCount} 次
+              </span>
+            )}
           </div>
           <h1 className="text-2xl sm:text-3xl font-bold font-serif-reader leading-tight">
             {article.title}
           </h1>
-          <p className="text-xs opacity-60">
-            點擊任意英文單字即可查看 9 維度深度解析；虛線為建議生字，黃底為已查詢單字。
+          <p className="text-xs opacity-65">
+            依您的個人詞彙水位（約 {vocabLevel.toLocaleString()} 字 · {levelMeta.cefr}）智慧預標虛線生字；黃底為學習中單字，點擊任意單字可查 9 維度解析。
           </p>
           <div className="flex flex-wrap items-center gap-3 pt-1">
             <button
@@ -240,10 +287,15 @@ export const ReaderView: React.FC<Props> = ({
               ) : (
                 <Sparkles className="w-3.5 h-3.5" />
               )}
-              {prefetching ? '預查中...' : '1 次請求預查本文標記生字（省額度防忙碌）'}
+              {prefetching ? '預查中...' : '1 次請求預查本文標記生字（省額度）'}
             </button>
             {prefetchMsg && <span className="text-xs opacity-75">{prefetchMsg}</span>}
           </div>
+          {ttsError && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50 dark:border-amber-800 dark:bg-amber-950/40 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+              {ttsError}
+            </div>
+          )}
         </div>
 
         {/* Paragraphs */}
@@ -290,7 +342,7 @@ export const ReaderView: React.FC<Props> = ({
                 </div>
 
                 {/* Paragraph Actions */}
-                <div className="mt-3 flex items-center justify-end gap-3 text-xs opacity-70">
+                <div className="mt-3 flex flex-wrap items-center justify-end gap-3 text-xs opacity-75">
                   <button
                     type="button"
                     onClick={() => ttsService.speak(p.en)}
@@ -298,6 +350,21 @@ export const ReaderView: React.FC<Props> = ({
                   >
                     <Volume2 className="w-3.5 h-3.5" />
                     朗讀本段
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={aiSpeakingId === p.id}
+                    onClick={() => handleAiSpeak(p.id, p.en)}
+                    className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-300 hover:underline disabled:opacity-50"
+                    title="呼叫 Gemini AI 自然語音朗讀並快取"
+                  >
+                    {aiSpeakingId === p.id ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Wand2 className="w-3.5 h-3.5" />
+                    )}
+                    {aiSpeakingId === p.id ? '生成語音中...' : 'AI 朗讀'}
                   </button>
 
                   {readingMode === 'en-only' && p.zh && (
@@ -321,6 +388,28 @@ export const ReaderView: React.FC<Props> = ({
               </section>
             );
           })}
+        </div>
+
+        {/* Complete Article & Update Vocab Level */}
+        <div
+          className={`mt-10 rounded-2xl border p-5 flex flex-wrap items-center justify-between gap-4 ${
+            darkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-stone-200'
+          }`}
+        >
+          <div className="space-y-1">
+            <div className="text-sm font-semibold">讀完這篇文章了嗎？</div>
+            <p className="text-xs opacity-65">
+              標記完成後，系統會依您未點查的生字比例自動拉高個人詞彙水位，未來只標真正可能卡關的字。
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleMarkCompleted}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-emerald-700"
+          >
+            <CheckCircle2 className="w-4 h-4" />
+            {completedToast ? '已更新詞彙水位！' : '完成本文閱讀'}
+          </button>
         </div>
       </main>
     </div>

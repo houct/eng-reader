@@ -12,6 +12,21 @@ type RetryCallback = (attempt: number, delayMs: number) => void;
 
 const RETRY_DELAYS_MS = [2000, 4000, 8000];
 const MIN_REQUEST_INTERVAL_MS = 1200;
+const FALLBACK_MODELS = [
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-2.0-flash-lite',
+  'gemini-2.0-flash',
+];
+
+function isDailyQuotaError(detail: string): boolean {
+  const lower = detail.toLowerCase();
+  return (
+    lower.includes('per day') ||
+    lower.includes('daily') ||
+    lower.includes('generate_content_free_tier_requests')
+  );
+}
 
 let queueTail: Promise<void> = Promise.resolve();
 let lastRequestAt = 0;
@@ -39,13 +54,45 @@ function enqueueRequest<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
+class DailyQuotaError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DailyQuotaError';
+  }
+}
+
 async function callGeminiJson<T>(
   prompt: string,
   apiKey: string,
   model: string,
   onRetry?: RetryCallback
 ): Promise<T> {
-  return enqueueRequest(() => callGeminiJsonInternal<T>(prompt, apiKey, model, onRetry));
+  const primaryModel = model || 'gemini-3.8-flash';
+  const autoFallback = storageService.getSettings().autoFallbackModel !== false;
+  const candidates = autoFallback
+    ? [primaryModel, ...FALLBACK_MODELS.filter((m) => m !== primaryModel)]
+    : [primaryModel];
+
+  let lastErr: unknown = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const targetModel = candidates[i];
+    try {
+      return await enqueueRequest(() =>
+        callGeminiJsonInternal<T>(prompt, apiKey, targetModel, onRetry)
+      );
+    } catch (err) {
+      lastErr = err;
+      // 僅在每日額度已滿或模型不存在（404）時自動切換備用模型
+      const isFallbackable =
+        err instanceof DailyQuotaError ||
+        (err instanceof Error && err.message.includes('HTTP 404'));
+      if (isFallbackable && i < candidates.length - 1) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('所有備用模型皆暫時無法使用。');
 }
 
 async function callGeminiJsonInternal<T>(
@@ -94,6 +141,11 @@ async function callGeminiJsonInternal<T>(
     if (response.status === 429 || response.status === 503) {
       const errData = await response.json().catch(() => ({}));
       const detail = errData?.error?.message || `HTTP ${response.status}`;
+      if (response.status === 429 && isDailyQuotaError(detail)) {
+        throw new DailyQuotaError(
+          `模型 ${model} 今日免費額度已用完。建議至「設定」點擊「偵測可用模型」切換其他 flash / flash-lite 模型。`
+        );
+      }
       if (attempt < RETRY_DELAYS_MS.length) {
         const delay = RETRY_DELAYS_MS[attempt];
         onRetry?.(attempt + 1, delay);

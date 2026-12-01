@@ -1,20 +1,25 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Search, Volume2 } from 'lucide-react';
+import { CheckCircle2, Clock, GraduationCap, Search, Volume2 } from 'lucide-react';
 import { VocabEntry } from '../types';
 import { ttsService } from '../services/ttsService';
+import { formatNextReviewLabel } from '../utils/srs';
 
 interface Props {
   vocabMap: Record<string, VocabEntry>;
+  dueCount: number;
   darkMode: boolean;
   onSelectWord: (word: string, sentence: string) => void;
   onToggleMastered: (word: string) => void;
+  onStartReview: () => void;
 }
 
 export const VocabListView: React.FC<Props> = ({
   vocabMap,
+  dueCount,
   darkMode,
   onSelectWord,
   onToggleMastered,
+  onStartReview,
 }) => {
   const [filter, setFilter] = useState<'learning' | 'mastered' | 'all'>('learning');
   const [query, setQuery] = useState('');
@@ -42,6 +47,38 @@ export const VocabListView: React.FC<Props> = ({
 
   return (
     <div className="space-y-4">
+      {/* SRS Review Banner */}
+      <div
+        className={`rounded-2xl border p-4 flex flex-wrap items-center justify-between gap-3 ${
+          darkMode
+            ? 'bg-indigo-950/35 border-indigo-900/70'
+            : 'bg-indigo-50/70 border-indigo-200/80'
+        }`}
+      >
+        <div className="flex items-center gap-3">
+          <div className="rounded-xl bg-indigo-600 p-2.5 text-white">
+            <GraduationCap className="w-5 h-5" />
+          </div>
+          <div>
+            <div className="text-sm font-bold">
+              間隔重複複習（SRS）· 今日待複習 {dueCount} 個單字
+            </div>
+            <div className="text-xs opacity-70">
+              支援「翻卡回憶」與「原句語境填空」，依記憶曲線自動排程下次複習時間。
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          disabled={dueCount === 0}
+          onClick={onStartReview}
+          className="rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-40"
+        >
+          {dueCount > 0 ? `開始今日複習 (${dueCount})` : '今日已全部複習完成'}
+        </button>
+      </div>
+
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex rounded-xl bg-stone-200/70 dark:bg-slate-800 p-1 text-xs">
           {[
@@ -87,7 +124,10 @@ export const VocabListView: React.FC<Props> = ({
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {items.map((entry) => (
-            <div key={entry.word} className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 ${cardCls}`}>
+            <div
+              key={entry.word}
+              className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 ${cardCls}`}
+            >
               <div>
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -108,7 +148,15 @@ export const VocabListView: React.FC<Props> = ({
                     </button>
                   </div>
 
-                  <span className="text-xs opacity-60">查詢 {entry.lookupCount} 次</span>
+                  <div className="flex items-center gap-2 text-xs opacity-65">
+                    <span>查 {entry.lookupCount} 次</span>
+                    {!entry.mastered && (
+                      <span className="inline-flex items-center gap-0.5 rounded-md bg-stone-100 dark:bg-slate-800 px-1.5 py-0.5">
+                        <Clock className="w-3 h-3" />
+                        {formatNextReviewLabel(entry.nextReviewAt)}
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 {entry.exampleSentence && (
